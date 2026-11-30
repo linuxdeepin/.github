@@ -188,10 +188,6 @@ jobs:
               branch = f"baseline/{group}"
               baseline_version = cfg["groups"][group].get("version")
               if group == "G2":
-                  if "versions" in cfg["groups"][group]:
-                      line = release_line(cfg, pr["base"]["ref"])
-                      branch = f"baseline/{line}/G2"
-                      baseline_version = cfg["groups"][group]["versions"][line]
                   previous = linglong_versions(repo, pr["base"]["sha"])
                   recipes = linglong_versions(source["full_name"], pr["head"]["sha"])
                   removed = previous.keys() - recipes.keys()
@@ -204,6 +200,10 @@ jobs:
                           raise RuntimeError(f"G2 {path} 版本只能升版: {previous[path]} -> {version}")
                   if before == after and previous == recipes:
                       return "版本信息未变化"
+                  if "versions" in cfg["groups"][group]:
+                      line = release_line(cfg, pr["base"]["ref"])
+                      branch = f"baseline/{line}/G2"
+                      baseline_version = cfg["groups"][group]["versions"][line]
               query = urlencode({"state": "all", "head": f"{owner}:{branch}",
                                  "sort": "created", "direction": "desc", "per_page": 1})
               prs = api(f"repos/{baseline}/pulls?{query}")
