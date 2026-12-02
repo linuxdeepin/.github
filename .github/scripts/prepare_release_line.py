@@ -191,7 +191,7 @@ def protection_payload(target, default, app_id):
         "required_status_checks": {"strict": True, "checks": [
             {"context": context, "app_id": binding} for context, binding in checks.items()]},
         "required_pull_request_reviews": reviews,
-        "enforce_admins": True,
+        "enforce_admins": False,
         "restrictions": _actors(source.get("restrictions")),
         "allow_force_pushes": False,
         "allow_deletions": False,
