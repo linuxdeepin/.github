@@ -111,6 +111,7 @@ teams:
         - deepin-skills
         - deepin-home
         - dcc-insider-plugin
+        - dde-app-services
   - name: deepin
     members:
       - felixonmars
@@ -322,7 +323,6 @@ teams:
         - dtk6systemsettings
         - qt6integration
         - qt6platform-plugins
-        - dde-app-services
         - dtk-template
         - dtksystemsettings
         - dtkdevice
