@@ -304,6 +304,7 @@ teams:
       - cjqkl
       - mhduiy
       - deepin-ci-robot
+      - MyLeeJiEun
     repositories_permissions:
       push:
         - dtk
