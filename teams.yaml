@@ -525,6 +525,8 @@ teams:
       - zhangyaninga
       - zy-seven
       - wineee
+      - tsic404
+      - asterwyx
     repositories_permissions:
       push:
         - dwayland
