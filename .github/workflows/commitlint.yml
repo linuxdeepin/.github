@@ -34,8 +34,7 @@ jobs:
           if echo "${PR_BODY}" | grep -Eiq "${BLOCKED_PATTERN}"; then
             echo "FAIL: PR description contains blocked co-author AI pattern." >&2
             echo "Blocked pattern: ${BLOCKED_PATTERN}" >&2
-            echo "Please remove AI-generated co-author lines from PR description." >&2
-            echo "reason=PR description contains blocked AI co-author pattern (e.g. 'Co-authored-by: ...ai/agent/copilot/...')" >> "$GITHUB_OUTPUT"
+            echo "reason=PR 描述包含被禁止的 AI co-author 署名（Co-authored-by: ...ai/agent/copilot 等），请删除后重新触发检查" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           echo "PASS: PR description does not contain blocked AI co-author pattern."
@@ -49,7 +48,7 @@ jobs:
           if [[ -n "${COMMIT_MSGS}" ]] && echo "${COMMIT_MSGS}" | grep -Eiq "${BLOCKED_PATTERN}"; then
             echo "FAIL: Commit messages contain blocked co-author AI pattern." >&2
             echo "Blocked pattern: ${BLOCKED_PATTERN}" >&2
-            echo "reason=Commit messages contain blocked AI co-author pattern (e.g. 'Co-authored-by: ...ai/agent/copilot/...')" >> "$GITHUB_OUTPUT"
+            echo "reason=Commit 信息包含被禁止的 AI co-author 署名（Co-authored-by: ...ai/agent/copilot 等），请修改 commit message 后重新推送" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           echo "PASS: Commit messages do not contain blocked AI co-author pattern."
@@ -62,79 +61,106 @@ jobs:
         if: always()
         shell: bash
         env:
-          GH_TOKEN: "${{ github.token }}"
+          GH_TOKEN: "*** github.token }}"
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          # Aggregate check results and surface failure reasons without
-          # requiring contributors to dig through the job log.
-          FAILED_REASONS=""
+          # 汇总各项检查结果，把失败原因直接呈现给贡献者，无需翻阅流程日志。
+          PR_DESC_REASON="${{ steps.pr_description_check.outputs.reason }}"
+          COMMIT_MSG_REASON="${{ steps.commit_messages_check.outputs.reason }}"
+          CHECKER_DETAIL=""
+          FAILED_COMMITS=""
 
-          record_failure() {
-            FAILED_REASONS="${FAILED_REASONS}
-          - $1"
-          }
+          # 定位当前 check run（用于更新状态描述；所有失败模式都需要，故前置）。
+          CHECK_RUN_ID=""
+          for _ in 1 2 3; do
+            CHECK_RUN_ID=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.status == "in_progress" and (.name | ascii_downcase | contains("commitlint")))] | .[0].id // empty' 2>/dev/null || true)
+            [ -n "${CHECK_RUN_ID}" ] && break
+            sleep 2
+          done
+
+          # 按检查类型分类收集失败原因及修复指引。
+          SUMMARY_LINES=()
+          append() { SUMMARY_LINES+=("$1"); }
 
           if [ "${{ steps.pr_description_check.outcome }}" = "failure" ]; then
-            record_failure "**PR description check failed**: ${{ steps.pr_description_check.outputs.reason }}"
+            append "### PR 描述检查"
+            append "- 原因：${PR_DESC_REASON}"
+            append "- 修复建议：从 PR 描述中删除 AI co-author 署名（Co-authored-by: ...ai/agent/copilot 等）后重新触发检查。"
           fi
 
           if [ "${{ steps.commit_messages_check.outcome }}" = "failure" ]; then
-            record_failure "**Commit message check failed**: ${{ steps.commit_messages_check.outputs.reason }}"
+            append "### Commit 信息 AI co-author 检查"
+            append "- 原因：${COMMIT_MSG_REASON}"
+            append "- 修复建议：修改对应 commit message（git commit --amend 或 rebase）后重新推送。"
           fi
 
           if [ "${{ steps.conventional_commits_check.outcome }}" = "failure" ]; then
-            # Best effort: pull the checker's failure annotations so the
-            # concrete rule violation (e.g. missing 'Log' trailer) is shown.
-            DETAIL=""
-            CHECK_RUN_ID=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs?per_page=100" \
-              --jq '[.check_runs[] | select(.status == "in_progress" and (.name | ascii_downcase | contains("commitlint")))] | .[0].id // empty' 2>/dev/null || true)
-            if [ -n "${CHECK_RUN_ID}" ]; then
-              DETAIL=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${CHECK_RUN_ID}/annotations" \
-                --jq '[.[] | select(.annotation_level == "failure" and .message != "Process completed with exit code 1.") | .message] | unique | join("; ")' 2>/dev/null || true)
+            # 尽力拉取 checker 的失败注解（最多重试 3 次，避免注解尚未可见的时序空窗）。
+            for _ in 1 2 3; do
+              if [ -n "${CHECK_RUN_ID}" ]; then
+                ANNOTATIONS=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${CHECK_RUN_ID}/annotations" 2>/dev/null || true)
+                CHECKER_DETAIL=$(printf '%s' "${ANNOTATIONS}" | jq -r '[.[]? | select(.annotation_level == "failure" and .message != "Process completed with exit code 1.") | (if ((.title // "") != "") then "\(.title)：\(.message)" else .message end)] | unique | join("；")' 2>/dev/null || true)
+                FAILED_COMMITS=$(printf '%s' "${ANNOTATIONS}" | jq -r '[.[]? | select(.annotation_level == "notice") | .message | capture("(?<sha>[0-9a-f]{7,40}) : Failed")?.sha] | unique | join("、")' 2>/dev/null || true)
+              fi
+              [ -n "${CHECKER_DETAIL}" ] && break
+              sleep 2
+            done
+            append "### Commit 格式检查（Conventional Commits）"
+            append "- 原因：${CHECKER_DETAIL:-未能获取到具体规则详情，请查看任务日志/注解}"
+            if [ -n "${FAILED_COMMITS}" ]; then
+              append "- 失败 commit：${FAILED_COMMITS}"
             fi
-            if [ -n "${DETAIL}" ]; then
-              record_failure "**Conventional commits check failed**: ${DETAIL} (fix your commit messages accordingly, e.g. required trailers such as 'Log:' must be present)"
-            else
-              record_failure "**Conventional commits check failed**: commit messages do not follow the required format (see job annotations/log for the exact rule, e.g. missing required trailer 'Log:')"
-            fi
+            append "- 修复建议：确保每条 commit 的 subject 符合 type(scope): 描述 格式、body 非空，且 Log: 等必需 trailer 位于消息最后一段（可被 git interpret-trailers 解析）。"
           fi
 
-          # Write the run summary (visible from the PR Checks tab).
+          # 判断是否有检查实际运行过（区分"全部通过"与"未运行"）。
+          ANY_RAN="no"
+          for _outcome in "${{ steps.pr_description_check.outcome }}" "${{ steps.commit_messages_check.outcome }}" "${{ steps.conventional_commits_check.outcome }}"; do
+            case "${_outcome}" in success|failure) ANY_RAN="yes" ;; esac
+          done
+
+          # 写入 run summary（PR Checks 页可见）。
           {
-            echo "## Commitlint result"
+            echo "## Commitlint 检查结果"
             echo ""
-            if [ -n "${FAILED_REASONS}" ]; then
-              echo "❌ **Commit message checks failed:**"
-              printf '%s\n' "${FAILED_REASONS}"
+            if [ "${#SUMMARY_LINES[@]}" -gt 0 ]; then
+              echo "❌ **Commit 信息检查未通过，原因如下：**"
               echo ""
-              echo "Please fix the issues above and push a new commit to re-trigger the checks."
+              printf '%s\n' "${SUMMARY_LINES[@]}"
+              echo ""
+              echo "修复后请推送新 commit 重新触发检查。"
+            elif [ "${ANY_RAN}" = "yes" ]; then
+              echo "✅ 所有 commit 信息检查通过。"
             else
-              echo "✅ All commit message checks passed."
+              echo "⚠️ 检查未运行（前置步骤失败或被跳过，请查看上方步骤日志）。"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Update the check run output so the reason is visible in the
-          # check status description, not only in the log.
-          if [ -n "${CHECK_RUN_ID:-}" ]; then
-            if [ -n "${FAILED_REASONS}" ]; then
-              OUTPUT_TITLE="commitlint: failed"
-              OUTPUT_SUMMARY="Commit message checks failed. Reasons:${FAILED_REASONS}"
+          # 更新 check run 状态描述（所有失败模式都生效，不再仅限 checker 失败场景）。
+          if [ -n "${CHECK_RUN_ID}" ]; then
+            if [ "${#SUMMARY_LINES[@]}" -gt 0 ]; then
+              OUTPUT_TITLE="commitlint：未通过"
+              OUTPUT_SUMMARY="Commit 信息检查未通过，原因：$(printf '%s ' "${SUMMARY_LINES[@]}")"
+            elif [ "${ANY_RAN}" = "yes" ]; then
+              OUTPUT_TITLE="commitlint：通过"
+              OUTPUT_SUMMARY="所有 commit 信息检查通过。"
             else
-              OUTPUT_TITLE="commitlint: passed"
-              OUTPUT_SUMMARY="All commit message checks passed."
+              OUTPUT_TITLE="commitlint：未运行"
+              OUTPUT_SUMMARY="检查未运行（前置步骤失败或被跳过，请查看任务日志）。"
             fi
-            # Truncate to fit the checks API limits (title 255, summary 65535).
+            # 截断以适配 checks API 限制（title 255，summary 65535）。
             OUTPUT_TITLE="${OUTPUT_TITLE:***"
-            OUTPUT_SUMMARY="${OUTPUT_SUMMARY:0:65000}"
+            OUTPUT_SUMMARY="${OUTPUT_SUMMARY:***"
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/check-runs/${CHECK_RUN_ID}" \
               -f "output[title]=${OUTPUT_TITLE}" \
               -f "output[summary]=${OUTPUT_SUMMARY}" \
-              -f "output[text]=Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-              >/dev/null 2>&1 || echo "::warning::Failed to update check run output"
+              -f "output[text]=查看详情：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              >/dev/null 2>&1 || echo "::warning::更新 check run 状态描述失败"
           fi
 
-          # Keep the job red when any check failed.
-          if [ -n "${FAILED_REASONS}" ]; then
-            echo "::error title=Commitlint failed::One or more commit message checks failed; see the run summary for details"
+          # 任一检查失败时保持任务红叉。
+          if [ "${#SUMMARY_LINES[@]}" -gt 0 ]; then
+            echo "::error title=Commitlint 未通过::Commit 信息检查未通过，原因见任务 Summary 页"
             exit 1
           fi
