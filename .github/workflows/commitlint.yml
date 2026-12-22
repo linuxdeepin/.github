@@ -2,6 +2,10 @@ name: commitlint
 on:
   workflow_call:
 
+permissions:
+  contents: read
+  checks: write
+
 jobs:
   commitlint:
     runs-on: ubuntu-latest
@@ -21,6 +25,7 @@ jobs:
           git cat-file -e ${{ github.event.pull_request.head.sha }} || echo "Head SHA 不存在！"
 
       - name: check PR description for AI co-author pattern
+        id: pr_description_check
         shell: bash
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -30,11 +35,13 @@ jobs:
             echo "FAIL: PR description contains blocked co-author AI pattern." >&2
             echo "Blocked pattern: ${BLOCKED_PATTERN}" >&2
             echo "Please remove AI-generated co-author lines from PR description." >&2
+            echo "reason=PR description contains blocked AI co-author pattern (e.g. 'Co-authored-by: ...ai/agent/copilot/...')" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           echo "PASS: PR description does not contain blocked AI co-author pattern."
 
       - name: check commit messages for AI co-author pattern
+        id: commit_messages_check
         shell: bash
         run: |
           BLOCKED_PATTERN='Co-authored-by:.*ai|Co-authored-by:.*agent|Co-authored-by:.*copilot|Co-authored-by:.*llm|Co-authored-by:.*gpt|Co-authored-by:.*claude|Co-authored-by:.*anthropic|Co-authored-by:.*openai|Co-authored-by:.*chatgpt|Co-authored-by:.*gemini|Co-authored-by:.*deepseek|Co-authored-by:.*mistral|Co-authored-by:.*llama|Co-authored-by:.*codestral'
@@ -42,9 +49,92 @@ jobs:
           if [[ -n "${COMMIT_MSGS}" ]] && echo "${COMMIT_MSGS}" | grep -Eiq "${BLOCKED_PATTERN}"; then
             echo "FAIL: Commit messages contain blocked co-author AI pattern." >&2
             echo "Blocked pattern: ${BLOCKED_PATTERN}" >&2
+            echo "reason=Commit messages contain blocked AI co-author pattern (e.g. 'Co-authored-by: ...ai/agent/copilot/...')" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           echo "PASS: Commit messages do not contain blocked AI co-author pattern."
 
       - name: Call Conventional Commits Checker
+        id: conventional_commits_check
         uses: linuxdeepin/action-conventionalcommits-checker@master
+
+      - name: Report result
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Aggregate check results and surface failure reasons without
+          # requiring contributors to dig through the job log.
+          FAILED_REASONS=""
+
+          record_failure() {
+            FAILED_REASONS="${FAILED_REASONS}
+          - $1"
+          }
+
+          if [ "${{ steps.pr_description_check.outcome }}" = "failure" ]; then
+            record_failure "**PR description check failed**: ${{ steps.pr_description_check.outputs.reason }}"
+          fi
+
+          if [ "${{ steps.commit_messages_check.outcome }}" = "failure" ]; then
+            record_failure "**Commit message check failed**: ${{ steps.commit_messages_check.outputs.reason }}"
+          fi
+
+          if [ "${{ steps.conventional_commits_check.outcome }}" = "failure" ]; then
+            # Best effort: pull the checker's failure annotations so the
+            # concrete rule violation (e.g. missing 'Log' trailer) is shown.
+            DETAIL=""
+            CHECK_RUN_ID=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.status == "in_progress" and (.name | ascii_downcase | contains("commitlint")))] | .[0].id // empty' 2>/dev/null || true)
+            if [ -n "${CHECK_RUN_ID}" ]; then
+              DETAIL=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${CHECK_RUN_ID}/annotations" \
+                --jq '[.[] | select(.annotation_level == "failure" and .message != "Process completed with exit code 1.") | .message] | unique | join("; ")' 2>/dev/null || true)
+            fi
+            if [ -n "${DETAIL}" ]; then
+              record_failure "**Conventional commits check failed**: ${DETAIL} (fix your commit messages accordingly, e.g. required trailers such as 'Log:' must be present)"
+            else
+              record_failure "**Conventional commits check failed**: commit messages do not follow the required format (see job annotations/log for the exact rule, e.g. missing required trailer 'Log:')"
+            fi
+          fi
+
+          # Write the run summary (visible from the PR Checks tab).
+          {
+            echo "## Commitlint result"
+            echo ""
+            if [ -n "${FAILED_REASONS}" ]; then
+              echo "❌ **Commit message checks failed:**"
+              printf '%s\n' "${FAILED_REASONS}"
+              echo ""
+              echo "Please fix the issues above and push a new commit to re-trigger the checks."
+            else
+              echo "✅ All commit message checks passed."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Update the check run output so the reason is visible in the
+          # check status description, not only in the log.
+          if [ -n "${CHECK_RUN_ID:-}" ]; then
+            if [ -n "${FAILED_REASONS}" ]; then
+              OUTPUT_TITLE="commitlint: failed"
+              OUTPUT_SUMMARY="Commit message checks failed. Reasons:${FAILED_REASONS}"
+            else
+              OUTPUT_TITLE="commitlint: passed"
+              OUTPUT_SUMMARY="All commit message checks passed."
+            fi
+            # Truncate to fit the checks API limits (title 255, summary 65535).
+            OUTPUT_TITLE="${OUTPUT_TITLE:***"
+            OUTPUT_SUMMARY="${OUTPUT_SUMMARY:0:65000}"
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/check-runs/${CHECK_RUN_ID}" \
+              -f "output[title]=${OUTPUT_TITLE}" \
+              -f "output[summary]=${OUTPUT_SUMMARY}" \
+              -f "output[text]=Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+              >/dev/null 2>&1 || echo "::warning::Failed to update check run output"
+          fi
+
+          # Keep the job red when any check failed.
+          if [ -n "${FAILED_REASONS}" ]; then
+            echo "::error title=Commitlint failed::One or more commit message checks failed; see the run summary for details"
+            exit 1
+          fi
